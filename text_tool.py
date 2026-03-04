@@ -36,6 +36,27 @@ _ACCENT_FALLBACKS = {
 }
 
 
+def _is_latin_extended(ch):
+    if len(ch) != 1:
+        return False
+    if ord(ch) < 0x80:
+        return False
+    name = unicodedata.name(ch, "")
+    return "LATIN" in name
+
+
+def _safe_latin_fallback(ch):
+    if ch in _ACCENT_FALLBACKS:
+        return _ACCENT_FALLBACKS[ch]
+
+    normalized = unicodedata.normalize("NFKD", ch)
+    ascii_safe = "".join(c for c in normalized if not unicodedata.combining(c))
+    ascii_safe = ascii_safe.replace("’", "'").replace("“", '"').replace("”", '"')
+    if not ascii_safe:
+        return "?"
+    return ascii_safe
+
+
 def _read_cstring(src):
     raw = b""
     while True:
@@ -139,6 +160,10 @@ def _encode_game_text(text):
 
     out = bytearray()
     for ch in text:
+        if not _ENABLE_ACCENT_FONT_PATCH and _is_latin_extended(ch):
+            out.extend(_safe_latin_fallback(ch).encode("cp932", errors="replace"))
+            continue
+
         if _ENABLE_ACCENT_FONT_PATCH and ch in _ACCENT_RESERVED_BYTES:
             out.extend(_ACCENT_RESERVED_BYTES[ch])
             continue
@@ -164,12 +189,7 @@ def _encode_game_text(text):
             out.extend(_ACCENT_FALLBACKS[ch].encode("cp932", errors="replace"))
             continue
 
-        normalized = unicodedata.normalize("NFKD", ch)
-        ascii_safe = "".join(c for c in normalized if not unicodedata.combining(c))
-        ascii_safe = ascii_safe.replace("’", "'").replace("“", '"').replace("”", '"')
-        if not ascii_safe:
-            ascii_safe = "?"
-        out.extend(ascii_safe.encode("cp932", errors="replace"))
+        out.extend(_safe_latin_fallback(ch).encode("cp932", errors="replace"))
     return bytes(out)
 
 

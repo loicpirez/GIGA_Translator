@@ -70,7 +70,8 @@ NeXAS script text is CP932/Shift-JIS. Unsupported characters are normalized unle
 - robust fallback for common Latin chars (`œ/æ/ç/ß`, etc.)
 - transliteration for unsupported accents when no table mapping exists
 
-By default, packing uses safe CP932-compatible output to avoid in-game `*` replacement.
+By default, packing uses safe CP932-compatible output and transliterates accented Latin letters
+(for example `é -> e`, `ç -> c`) to avoid CJK-looking glyph substitutions in-game.
 If you explicitly want x0213 byte output, run with:
 
 ```bash
