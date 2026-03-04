@@ -1,109 +1,274 @@
-import struct
+import argparse
 import json
 import os
-import argparse
-import sys
+import struct
+import tempfile
+import unicodedata
+
+
+_CHAR_TABLE = None
+_ENABLE_X0213 = os.environ.get("NEXAS_ENABLE_X0213", "0") == "1"
+_ENABLE_ACCENT_FONT_PATCH = os.environ.get("NEXAS_ACCENT_FONT_PATCH", "0") == "1"
+
+_ACCENT_RESERVED_BYTES = {
+    "é": b"\x7b",
+    "è": b"\x7c",
+    "à": b"\x7d",
+    "ç": b"\x7e",
+    "œ": b"\x60",
+    "æ": b"\x5e",
+    "É": b"\x5b",
+    "È": b"\x5d",
+    "À": b"\x7f",
+    "Ç": b"\x5c",
+    "Œ": b"\x7a",
+    "Æ": b"\x79",
+}
+
+_ACCENT_FALLBACKS = {
+    "œ": "oe",
+    "Œ": "OE",
+    "æ": "ae",
+    "Æ": "AE",
+    "ß": "ss",
+    "ç": "c",
+    "Ç": "C",
+}
+
+
+def _read_cstring(src):
+    raw = b""
+    while True:
+        byte = src.read(1)
+        if not byte or byte == b"\x00":
+            break
+        raw += byte
+    try:
+        return raw.decode("cp932")
+    except UnicodeDecodeError:
+        try:
+            return raw.decode("shift_jisx0213")
+        except UnicodeDecodeError:
+            return raw.decode("utf-8", errors="ignore")
+
+
+def _read_cstring_raw(src):
+    raw = b""
+    while True:
+        byte = src.read(1)
+        if not byte or byte == b"\x00":
+            break
+        raw += byte
+    return raw
+
+
+def _skip_cstrings(src, count):
+    for _ in range(count):
+        while True:
+            byte = src.read(1)
+            if not byte or byte == b"\x00":
+                break
+
+
+def _load_tbl_mapping():
+    candidates = [
+        os.path.join(os.path.dirname(__file__), "tbl.txt"),
+        os.path.join(os.path.dirname(__file__), "..", "tbl.txt"),
+    ]
+
+    mapping = {}
+    encodings = ["utf-16", "utf-8-sig", "utf-8", "cp932", "latin1"]
+
+    for path in candidates:
+        if not os.path.exists(path):
+            continue
+
+        loaded = False
+        for enc in encodings:
+            try:
+                with open(path, "r", encoding=enc) as f:
+                    for raw_line in f:
+                        line = raw_line.strip()
+                        if not line or line.startswith("#") or "=" not in line:
+                            continue
+
+                        left, right = line.split("=", 1)
+                        left = left.strip().lower().replace("0x", "")
+                        right = right.strip()
+                        if not left:
+                            continue
+
+                        try:
+                            code = int(left, 16)
+                        except ValueError:
+                            continue
+
+                        if right == r"\n":
+                            key = "\n"
+                        elif right == r"\r":
+                            key = "\r"
+                        elif right == r"\t":
+                            key = "\t"
+                        elif right == "":
+                            key = "="
+                        else:
+                            key = right[0]
+
+                        if code > 0xFF:
+                            val = struct.pack(">H", code)
+                        else:
+                            val = struct.pack("B", code)
+
+                        if key not in mapping:
+                            mapping[key] = val
+
+                loaded = True
+                break
+            except Exception:
+                continue
+
+        if not loaded:
+            continue
+    return mapping
+
+
+def _encode_game_text(text):
+    global _CHAR_TABLE
+    if _CHAR_TABLE is None:
+        _CHAR_TABLE = _load_tbl_mapping()
+
+    out = bytearray()
+    for ch in text:
+        if _ENABLE_ACCENT_FONT_PATCH and ch in _ACCENT_RESERVED_BYTES:
+            out.extend(_ACCENT_RESERVED_BYTES[ch])
+            continue
+
+        if ch in _CHAR_TABLE:
+            out.extend(_CHAR_TABLE[ch])
+            continue
+
+        try:
+            out.extend(ch.encode("cp932"))
+            continue
+        except UnicodeEncodeError:
+            pass
+
+        if _ENABLE_X0213:
+            try:
+                out.extend(ch.encode("shift_jisx0213"))
+                continue
+            except UnicodeEncodeError:
+                pass
+
+        if ch in _ACCENT_FALLBACKS:
+            out.extend(_ACCENT_FALLBACKS[ch].encode("cp932", errors="replace"))
+            continue
+
+        normalized = unicodedata.normalize("NFKD", ch)
+        ascii_safe = "".join(c for c in normalized if not unicodedata.combining(c))
+        ascii_safe = ascii_safe.replace("’", "'").replace("“", '"').replace("”", '"')
+        if not ascii_safe:
+            ascii_safe = "?"
+        out.extend(ascii_safe.encode("cp932", errors="replace"))
+    return bytes(out)
+
 
 def extract_text(bin_path, json_path):
-    footer_data = b''
-    strings = []
-    
-    with open(bin_path, 'rb') as f:
-        # Read Header
-        header = f.read(8)
-        if len(header) < 8:
-            print("Invalid header")
-            return
-            
-        entry_count = struct.unpack('<I', header[4:8])[0]
-        
-        # Calculate offset
-        table_offset = (entry_count * 8) + 8
-        f.seek(table_offset)
-        
-        # Read String Count
-        str_count_bytes = f.read(4)
-        if not str_count_bytes:
-            print(f"Error: {bin_path} seems truncated or invalid.")
-            return
-            
-        str_count = struct.unpack('<I', str_count_bytes)[0]
-        
-        for i in range(str_count):
-            raw = b''
-            while True:
-                c = f.read(1)
-                if not c or c == b'\x00':
-                    break
-                raw += c
-            try:
-                s = raw.decode('shift_jis')
-            except UnicodeDecodeError:
-                s = raw.decode('utf-8', errors='ignore') # Fallback
-            strings.append(s)
-            
-        final_pos = f.tell()
-        print(f"Finished reading strings at {final_pos}")
-        
-        # Check for trailing data
-        remaining = f.read()
-        if remaining:
-            print(f"Found {len(remaining)} bytes of extra data after strings.")
-            footer_data = remaining
-            
-    with open(json_path, 'w', encoding='utf-8') as f:
-        json.dump(strings, f, indent=2, ensure_ascii=False)
-    print(f"Extracted {len(strings)} strings to {json_path}")
-    
-    if footer_data:
-        footer_path = json_path + '.footer'
-        with open(footer_path, 'wb') as f:
-            f.write(footer_data)
-        print(f"Saved footer to {footer_path}")
+    with open(bin_path, "rb") as src:
+        src.seek(4)
+        entry_count = struct.unpack("<I", src.read(4))[0]
+        str_offset = (entry_count << 1) * 4 + 8
+        src.seek(str_offset)
+        str_count = struct.unpack("<I", src.read(4))[0]
+
+        src.seek(src.tell() + 1)
+        editable_count = max(str_count - 1, 0)
+        strings = [_read_cstring(src) for _ in range(editable_count)]
+
+    payload = {
+        "editable_count": editable_count,
+        "strings": strings,
+    }
+    with open(json_path, "w", encoding="utf-8") as dst:
+        json.dump(payload, dst, ensure_ascii=False, indent=2)
+    print(f"Extracted {editable_count} editable strings -> {json_path}")
+
 
 def repack_text(original_bin, json_path, new_bin):
-    data_block = b''
-    
-    with open(original_bin, 'rb') as f:
-        # Read Header & Entries
-        header = f.read(8)
-        entry_count = struct.unpack('<I', header[4:8])[0]
-        table_offset = (entry_count * 8) + 8
-        
-        f.seek(0)
-        data_block = f.read(table_offset)
-        
-    with open(json_path, 'r', encoding='utf-8') as f:
-        strings = json.load(f)
-        
-    footer_path = json_path + '.footer'
-    footer_data = b''
-    if os.path.exists(footer_path):
-        with open(footer_path, 'rb') as f:
-            footer_data = f.read()
-            print(f"Loaded {len(footer_data)} bytes of footer data")
-        
-    with open(new_bin, 'wb') as f:
-        f.write(data_block)
-        
-        # Write String Count
-        f.write(struct.pack('<I', len(strings)))
-        
-        # Write Strings
-        for s in strings:
-            # Encode back to Shift-JIS (or compatible cp932)
-            try:
-                b = s.encode('shift_jis')
-            except UnicodeEncodeError:
-                b = s.encode('shift_jis', errors='replace')
-            
-            f.write(b)
-            f.write(b'\x00') # Null terminator
-            
-        # Append Footer
-        if footer_data:
-            f.write(footer_data)
-            
+    with open(json_path, "r", encoding="utf-8") as src_json:
+        payload = json.load(src_json)
+
+    if isinstance(payload, list):
+        strings = payload
+        expected_count = None
+    else:
+        strings = payload.get("strings", [])
+        expected_count = payload.get("editable_count")
+
+    same_path = os.path.abspath(original_bin) == os.path.abspath(new_bin)
+    tmp_output = None
+    if same_path:
+        tmp_fd, tmp_output = tempfile.mkstemp(prefix="nexas_repack_", suffix=".bin", dir=os.path.dirname(new_bin) or ".")
+        os.close(tmp_fd)
+        output_path = tmp_output
+    else:
+        output_path = new_bin
+
+    try:
+        with open(original_bin, "rb") as src, open(output_path, "wb") as dst:
+            src.seek(4)
+            entry_count = struct.unpack("<I", src.read(4))[0]
+            str_offset = (entry_count << 1) * 4 + 8
+
+            src.seek(str_offset)
+            str_count = struct.unpack("<I", src.read(4))[0]
+            editable_count = max(str_count - 1, 0)
+
+            if expected_count is None and len(strings) == editable_count + 1:
+                strings = strings[1:]
+
+            if expected_count is not None and expected_count != editable_count:
+                raise ValueError(f"JSON editable_count={expected_count}, but BIN expects {editable_count}")
+            if len(strings) != editable_count:
+                raise ValueError(
+                    f"JSON has {len(strings)} strings, but BIN expects exactly {editable_count}. "
+                    "Do not add/remove lines; only edit text content."
+                )
+
+            src.seek(str_offset)
+            _ = struct.unpack("<I", src.read(4))[0]
+            src.seek(src.tell() + 1)
+            original_raw = []
+            original_decoded = []
+            for _ in range(editable_count):
+                raw = _read_cstring_raw(src)
+                original_raw.append(raw)
+                try:
+                    original_decoded.append(raw.decode("cp932"))
+                except UnicodeDecodeError:
+                    try:
+                        original_decoded.append(raw.decode("shift_jisx0213"))
+                    except UnicodeDecodeError:
+                        original_decoded.append(raw.decode("utf-8", errors="ignore"))
+            tail_data = src.read()
+
+            src.seek(0)
+            dst.write(src.read(str_offset + 5))
+
+            for i, line in enumerate(strings):
+                if line == original_decoded[i]:
+                    dst.write(original_raw[i])
+                else:
+                    dst.write(_encode_game_text(line))
+                dst.write(b"\x00")
+            dst.write(tail_data)
+
+        if same_path:
+            os.replace(output_path, new_bin)
+    finally:
+        if same_path and tmp_output and os.path.exists(tmp_output):
+            os.remove(tmp_output)
+
     print(f"Repacked {new_bin}")
 
 if __name__ == '__main__':
