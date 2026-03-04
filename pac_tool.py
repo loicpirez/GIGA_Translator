@@ -319,10 +319,11 @@ class PacFile:
         # Prepare PAC
         # Mode 4 (Zlib) is safer for packing unless requested
         self.mode = 7 if use_zstd else 4
+        magic = b'PAC\x7F' if self.mode == 7 else b'PAC\0'
         
         with open(pac_path, 'wb') as f:
             # Header
-            f.write(b'PAC\0')
+            f.write(magic)
             f.write(struct.pack('<I', len(files)))
             f.write(struct.pack('<I', self.mode))
             
